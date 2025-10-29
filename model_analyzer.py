@@ -196,6 +196,59 @@ class ModelAnalyzer:
         hidden_size = config.get_hidden_size(model_params)
         num_key_value_heads = config.get_num_key_value_heads(model_params)
         num_hidden_layers = config.get_num_hidden_layers(model_params)
+        is_vlm = False
+        if hasattr(self.model_params, "vision_config"):
+            is_vlm = True
+            conv_oc = self.model_params.vision_config.hidden_size
+            spatial_size = self.model_params.vision_config.spatial_merge_size
+            patch_size = self.model_params.vision_config.patch_size
+            kernel_size = (spatial_size, patch_size, patch_size)
+            vl_mlp_intermediate_size = self.model_params.vision_config.intermediate_size
+            window_size = self.model_params.vision_config.window_size
+            num_vision_layers = self.model_params.vision_config.depth
+
+
+        for name, (ic, oc) in config.get_vision_linear_layers(model_params, tp_size).items():
+            is_kv_proj = name in ["k_proj", "v_proj"]
+            is_normal_proj = not is_kv_proj
+            # for prefill
+            self._analyze_to_results(
+                "prefill",
+                name,
+                OPs=ic * oc * batchsize * seqlen * 2,
+                load_weight=ic * oc * w_byte,
+                load_act=ic * batchsize * seqlen * a_byte,
+                store_act=(0 if is_kv_proj else oc * batchsize * seqlen * a_byte),
+                load_kv_cache=0,
+                store_kv_cache=(0 if is_normal_proj else oc * batchsize * seqlen * kv_byte),
+            )
+            
+        # vision attention
+        # for prefill
+        head_size = hidden_size // num_attention_heads
+        num_windows = (seqlen + window_size - 1 ) // window_size
+        qk_matmul_OPs = window_size * window_size * head_size * num_attention_heads * batchsize * 2 * num_windows
+        sv_matmul_OPs = window_size * head_size * window_size * num_attention_heads * batchsize * 2 * num_windows
+        softmax_OPs = batchsize * num_attention_heads * window_size * window_size * 5 * num_windows
+        
+        if use_flashattention:
+            name = f"vision_fused_attention_with_document_mask"
+            bandwidth, max_OPS, onchip_buffer = self.get_hardware_info()
+            # flashattention-2 https://arxiv.org/pdf/2307.08691.pdf
+            block_size_r = min(math.ceil(onchip_buffer / (kv_byte * head_size)), head_size)
+            n_blocks_r = math.ceil(seqlen / block_size_r)
+            q_numel = seqlen * head_size * batchsize * num_attention_heads * a_byte
+            o_numel = seqlen * seqlen * batchsize * num_attention_heads * a_byte
+            self._analyze_to_results(
+                "prefill",
+                name,
+                OPs=qk_matmul_OPs + sv_matmul_OPs + softmax_OPs,
+                load_weight=0,
+                load_act=q_numel,
+                store_act=o_numel * 2,  # initialize O and save O
+                load_kv_cache=n_blocks_r * (seqlen) * head_size * batchsize * num_key_value_heads * kv_byte * 2,
+                store_kv_cache=0,
+            )
 
         for name, (ic, oc) in config.get_linear_layers(model_params, tp_size).items():
             # for linear layers
